@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=恢复远控开关
+Comment=仅当上次开启远控时，在登录桌面后恢复等待
+Exec=/usr/bin/python3 -B "@ROOT@/tunnel.py" restore
+Icon=@ROOT@/icons/enable.svg
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+Terminal=false
+StartupNotify=false

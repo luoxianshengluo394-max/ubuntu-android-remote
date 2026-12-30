@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=开启远控
+GenericName=TigerVNC 手机远程桌面
+Comment=持续等待手机，断开后可重连，登录后自动恢复
+Exec=/usr/bin/python3 -B "@ROOT@/tunnel.py" start
+Icon=@ROOT@/icons/enable.svg
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=AVNC;VNC;SSH;远程;手机;远控;开启;Remote;Start;
+StartupNotify=false

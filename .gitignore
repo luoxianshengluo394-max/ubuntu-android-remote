@@ -1,0 +1,19 @@
+# Generated locally. Never commit paired credentials, clipboard data or logs.
+/private/
+/phone/
+/runtime/
+/bin/
+/deploy/
+*.pem
+*.key
+*.crt
+*.pub
+*.log
+*.toml
+*.zip
+*.apk
+*.deb
+*.pyc
+__pycache__/
+.env*
+fingerprints.txt

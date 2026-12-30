@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=关闭远控
+GenericName=关闭手机远程桌面
+Comment=立即断开手机并停止等待，登录后保持关闭
+Exec=/usr/bin/python3 -B "@ROOT@/tunnel.py" stop
+Icon=@ROOT@/icons/disable.svg
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=AVNC;VNC;SSH;远程;手机;远控;关闭;Remote;Stop;
+StartupNotify=false

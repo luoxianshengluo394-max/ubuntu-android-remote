@@ -1,0 +1,277 @@
+--- original/unix/x0vncserver/CMakeLists.txt	2026-12-31 05:18:13.121984131 +0800
++++ src/unix/x0vncserver/CMakeLists.txt	2026-12-31 05:18:13.123037922 +0800
+@@ -54,3 +54,8 @@
+ 
+ install(TARGETS x0vncserver DESTINATION ${CMAKE_INSTALL_FULL_BINDIR})
+ install(FILES x0vncserver.man DESTINATION ${CMAKE_INSTALL_FULL_MANDIR}/man1 RENAME x0vncserver.1)
++
++find_package(PkgConfig REQUIRED)
++pkg_check_modules(PHONEGTK REQUIRED IMPORTED_TARGET gtk+-3.0)
++target_sources(x0vncserver PRIVATE PhoneText.cxx)
++target_link_libraries(x0vncserver PkgConfig::PHONEGTK)
+--- original/unix/x0vncserver/XDesktop.h	2026-12-31 05:18:13.122051407 +0800
++++ src/unix/x0vncserver/XDesktop.h	2026-12-31 05:18:13.136958091 +0800
+@@ -22,6 +22,9 @@
+ #define __XDESKTOP_H__
+ 
+ #include <rfb/SDesktop.h>
++#include <rfb/Timer.h>
++#include <vector>
++#include <string>
+ #include <tx/TXWindow.h>
+ #include <unixcommon.h>
+ 
+@@ -71,6 +74,12 @@
+   virtual void queryRejected();
+ 
+ protected:
++  struct MobileKey { rdr::U32 sym,code; bool down; };
++  std::vector<MobileKey> batch;
++  rfb::MethodTimer<XDesktop> batchTimer;
++  Window batchFocus;
++  bool flushBatch(rfb::Timer* t);
++  void normalKey(rdr::U32 sym, rdr::U32 code, bool down);
+   Display* dpy;
+   Geometry* geometry;
+   XPixelBuffer* pb;
+--- original/unix/x0vncserver/XDesktop.cxx	2026-12-31 05:18:13.122015580 +0800
++++ src/unix/x0vncserver/XDesktop.cxx	2026-12-31 05:18:13.137148788 +0800
+@@ -23,6 +23,7 @@
+ #endif
+ 
+ #include <assert.h>
++#include <gdk/gdk.h>
+ #include <signal.h>
+ #include <unistd.h>
+ 
+@@ -78,7 +79,7 @@
+ };
+ 
+ XDesktop::XDesktop(Display* dpy_, Geometry *geometry_)
+-  : dpy(dpy_), geometry(geometry_), pb(0), server(0),
++  : batchTimer(this,&XDesktop::flushBatch), batchFocus(None), dpy(dpy_), geometry(geometry_), pb(0), server(0),
+     queryConnectDialog(0), queryConnectSock(0),
+     oldButtonMask(0), haveXtest(false), haveDamage(false),
+     maxButtons(0), running(false), ledMasks(), ledState(0),
+@@ -274,6 +275,7 @@
+ }
+ 
+ void XDesktop::stop() {
++  batchTimer.stop(); batch.clear();
+   running = false;
+ 
+   // Delete added keycodes
+@@ -339,6 +341,7 @@
+ void XDesktop::pointerEvent(const Point& pos, int buttonMask) {
+ #ifdef HAVE_XTEST
+   if (!haveXtest) return;
++  if (!batch.empty() && buttonMask != oldButtonMask) flushBatch(NULL);
+   XTestFakeMotionEvent(dpy, DefaultScreen(dpy),
+                        geometry->offsetLeft() + pos.x,
+                        geometry->offsetTop() + pos.y,
+@@ -444,7 +447,7 @@
+   changes.num_key_syms = 1;
+ 
+   if (XkbChangeMap(dpy, xkb, &changes)) {
+-    vlog.info("Added unknown keysym %s to keycode %d", XKeysymToString(keysym), key);
++
+     addedKeysyms[keysym] = key;
+     return key;
+   }
+@@ -514,7 +517,60 @@
+ }
+ 
+ 
++extern bool phonePaste(Display*,Window,const std::string&);
++
++static gunichar mobileChar(rdr::U32 ks) {
++  if (ks==10 || ks==13) return 10;
++  if (ks>=0xff00 && ks<=0xffff) return 0; // real shortcuts and special keys
++  gunichar c=gdk_keyval_to_unicode(ks);
++  return g_unichar_validate(c) && g_unichar_isprint(c) ? c : 0;
++}
++
++bool XDesktop::flushBatch(rfb::Timer*) {
++  batchTimer.stop();
++  if (batch.empty()) return false;
++  std::vector<MobileKey> events;
++  events.swap(batch);
++  std::string utf8;
++  bool composed=false;
++  for (const auto& e:events) {
++    if (!e.down) continue;
++    gunichar ch=mobileChar(e.sym);
++    if (!ch) continue;
++    composed |= ch>=128 || ch==10;
++    char buf[8];
++    int n=g_unichar_to_utf8(ch,buf);
++    utf8.append(buf,n);
++  }
++  if (composed) {
++    Window focus; int revert;
++    XGetInputFocus(dpy,&focus,&revert);
++    if (focus!=batchFocus) return false;
++    if (phonePaste(dpy,focus,utf8)) return false;
++  }
++  for (const auto& e:events) normalKey(e.sym,e.code,e.down);
++  return false;
++}
++
+ void XDesktop::keyEvent(rdr::U32 keysym, rdr::U32 xtcode, bool down) {
++  if (!haveXtest) return;
++  const bool shift=keysym==XK_Shift_L || keysym==XK_Shift_R;
++  // AVNC emits the text box as a burst of keysyms with no physical scan code.
++  if (!xtcode && pressedKeys.empty() && (mobileChar(keysym) || shift)) {
++    if (batch.empty()) {
++      int revert;
++      XGetInputFocus(dpy,&batchFocus,&revert);
++    }
++    batch.push_back({keysym,xtcode,down});
++    if (batch.size()>=16384) flushBatch(NULL);
++    else batchTimer.start(38);
++    return;
++  }
++  flushBatch(NULL);
++  normalKey(keysym,xtcode,down);
++}
++
++void XDesktop::normalKey(rdr::U32 keysym, rdr::U32 xtcode, bool down) {
+ #ifdef HAVE_XTEST
+   int keycode = 0;
+ 
+--- original/unix/x0vncserver/PhoneText.cxx	1970-01-01 07:30:00.000000000 +0730
++++ src/unix/x0vncserver/PhoneText.cxx	2026-12-31 05:19:18.675367689 +0800
+@@ -0,0 +1,133 @@
++// Paste already-composed mobile text only. No network or disk I/O.
++#include <gtk/gtk.h>
++#include <gdk/gdkx.h>
++#include <X11/extensions/XTest.h>
++#include <X11/XKBlib.h>
++#include <X11/keysym.h>
++#include <rfb/Timer.h>
++#include <string>
++#include <cstring>
++#include <unistd.h>
++
++static bool initialized;
++static void dispatch() {
++  for (int i=0; i<120 && g_main_context_iteration(NULL,FALSE); i++) {}
++}
++struct GtkDispatch : rfb::Timer::Callback {
++  rfb::Timer t;
++  GtkDispatch(): t(this) { t.start(35); }
++  bool handleTimeout(rfb::Timer*) { dispatch(); return true; }
++};
++
++static GtkClipboard *getClipboard() {
++  if (!initialized) {
++    gtk_disable_setlocale();
++    gdk_set_allowed_backends("x11");
++    if (!gtk_init_check(NULL,NULL)) return NULL;
++    initialized=true;
++    static GtkDispatch events;
++    (void)events;
++  }
++  return gtk_clipboard_get(GDK_SELECTION_CLIPBOARD);
++}
++
++struct Transfer {
++  std::string text;
++  bool owned, requested;
++  Transfer():owned(true),requested(false){}
++};
++
++static void provide(GtkClipboard*, GtkSelectionData *dst, guint, gpointer user) {
++  Transfer *v=static_cast<Transfer*>(user);
++  if (gtk_selection_data_set_text(dst,v->text.c_str(),v->text.size())) v->requested=true;
++}
++static void lost(GtkClipboard*, gpointer user) {
++  static_cast<Transfer*>(user)->owned=false;
++}
++
++static bool terminal(Display *dpy, Window win) {
++  XClassHint hint={};
++  if (!XGetClassHint(dpy,win,&hint)) return false;
++  std::string name=hint.res_class ? hint.res_class : "";
++  if (hint.res_name) XFree(hint.res_name);
++  if (hint.res_class) XFree(hint.res_class);
++  return name=="Gnome-terminal" || name=="Gnome-terminal-server" ||
++         name=="Xfce4-terminal" || name=="Tilix" || name=="Terminator" ||
++         name=="konsole" || name=="Alacritty" || name=="kitty";
++}
++
++bool phonePaste(Display *dpy,Window target,const std::string &text) {
++  if (text.empty() || target==None || target==PointerRoot) return false;
++  GtkClipboard *cb=getClipboard();
++  if (!cb) return false;
++  dispatch();
++  // Preserve the previous plain text, or an image if it was not text.
++  GdkDisplay *display=gtk_clipboard_get_display(cb);
++  Display *gdpy=GDK_DISPLAY_XDISPLAY(display);
++  Atom selection=XInternAtom(gdpy,"CLIPBOARD",False);
++  Window originalOwner=XGetSelectionOwner(gdpy,selection);
++  gchar *previous=gtk_clipboard_wait_for_text(cb);
++  GdkPixbuf *picture=NULL;
++  if (!previous && gtk_clipboard_wait_is_image_available(cb))
++    picture=gtk_clipboard_wait_for_image(cb);
++  Window active; int revert;
++  XGetInputFocus(dpy,&active,&revert);
++  XkbStateRec state;
++  if (active!=target || XGetSelectionOwner(gdpy,selection)!=originalOwner) {
++    g_free(previous);
++    if (picture) g_object_unref(picture);
++    return true; // never send delayed text to a newly focused window
++  }
++  if (XkbGetState(dpy,XkbUseCoreKbd,&state)!=Success ||
++      (state.mods & (ControlMask|Mod1Mask|Mod4Mask|ShiftMask))) {
++    g_free(previous);
++    if (picture) g_object_unref(picture);
++    return false;
++  }
++  const bool shift=terminal(dpy,active);
++  // GTK can keep a selection callback alive beyond this call. Never hand it
++  // stack storage. The service is single-threaded and handles one client.
++  static Transfer transfer;
++  transfer.owned=true;
++  transfer.requested=false;
++  transfer.text=text;
++  const GtkTargetEntry targets[]={
++    {(gchar*)"UTF8_STRING",0,0},{(gchar*)"text/plain;charset=utf-8",0,0},
++    {(gchar*)"text/plain",0,0},{(gchar*)"TEXT",0,0},{(gchar*)"STRING",0,0}
++  };
++  bool ok=gtk_clipboard_set_with_data(cb,targets,G_N_ELEMENTS(targets),provide,lost,&transfer);
++  if (ok) {
++    gdk_display_sync(gtk_clipboard_get_display(cb));
++    KeyCode ctrl=XKeysymToKeycode(dpy,XK_Control_L), v=XKeysymToKeycode(dpy,XK_v);
++    KeyCode sh=XKeysymToKeycode(dpy,XK_Shift_L);
++    XGetInputFocus(dpy,&active,&revert);
++    if (target==active && ctrl && v && (!shift || sh)) {
++      XTestFakeKeyEvent(dpy,ctrl,True,0);
++      if (shift) XTestFakeKeyEvent(dpy,sh,True,0);
++      XTestFakeKeyEvent(dpy,v,True,0);
++      XTestFakeKeyEvent(dpy,v,False,0);
++      if (shift) XTestFakeKeyEvent(dpy,sh,False,0);
++      XTestFakeKeyEvent(dpy,ctrl,False,0);
++      XFlush(dpy);
++      const gint64 end=g_get_monotonic_time()+450000;
++      gint64 served=0;
++      while (transfer.owned && g_get_monotonic_time()<end) {
++        dispatch();
++        if (transfer.requested && !served) served=g_get_monotonic_time();
++        if (served && g_get_monotonic_time()-served>45000) break;
++        g_usleep(1500);
++      }
++    }
++    // A local copy during paste must take precedence.
++    if (transfer.owned && gdk_selection_owner_get_for_display(display,GDK_SELECTION_CLIPBOARD)) {
++      if (previous) gtk_clipboard_set_text(cb,previous,-1);
++      else if (picture) gtk_clipboard_set_image(cb,picture);
++      else gtk_clipboard_clear(cb);
++    }
++    gdk_display_flush(gtk_clipboard_get_display(cb));
++  }
++  transfer.text.clear();
++  g_free(previous);
++  if (picture) g_object_unref(picture);
++  return ok;
++}
